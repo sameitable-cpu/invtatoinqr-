@@ -15,6 +15,8 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
     <!-- HTML5 QR Scanner -->
     <script src="https://unpkg.com/html5-qrcode" type="text/javascript"></script>
+    <!-- Supabase Client -->
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 
     <style>
         body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f3f4f6; }
@@ -196,10 +198,30 @@
 
     <script>
         // --- State Management ---
+        // إعدادات قاعدة البيانات (Supabase)
+        const SUPABASE_URL = 'https://znfghkvfivlwtaltuzwz.supabase.co';
+        const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InpuZmdoa3ZmaXZsd3RhbHR1end6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzc0MTMwNDcsImV4cCI6MjA5Mjk4OTA0N30.4kv3trgFDwUVIxGsN-7x7ljrvXaX5bV_tPQPuy9bCH0';
+        
+        let supabaseClient = null;
+        try {
+            if (typeof supabase !== 'undefined') {
+                supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+            }
+        } catch (e) {
+            console.error("Supabase Connection Error:", e);
+        }
+
         let uploadedImage = null;
         let qrSettings = { x: 85, y: 85, size: 10 }; // Default as requested in user image
         let db = JSON.parse(localStorage.getItem('party_db')) || {};
         let html5QrScanner = null;
+
+        window.addEventListener('DOMContentLoaded', async () => {
+            await updateDbView();
+            if (supabaseClient) {
+                showToast("متصل بنجاح بقاعدة البيانات السحابية", "success");
+            }
+        });
 
         // --- Navigation ---
         function switchTab(tabId) {
@@ -305,6 +327,7 @@
             document.getElementById('loadingIndicator').classList.remove('hidden');
 
             setTimeout(async () => {
+                let cloudRecords = [];
                 try {
                     const { jsPDF } = window.jspdf;
                     const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
@@ -350,6 +373,9 @@
                         
                         if(!db[inviteId]) db[inviteId] = { status: 'لم يحضر', time: '-' };
 
+                        // إضافة للسحابة دائماً عند التوليد لضمان المزامنة
+                        if (supabaseClient) cloudRecords.push({ id: inviteId, status: 'لم يحضر' });
+
                         tCtx.clearRect(0, 0, tempWidth, tempHeight);
                         tCtx.drawImage(uploadedImage, 0, 0, tempWidth, tempHeight);
 
@@ -379,9 +405,17 @@
                             currentX += drawWidth + margin;
                         }
                     }
+                    
+                    // حفظ البيانات الجديدة في السحابة
+                    if (supabaseClient && cloudRecords.length > 0) {
+                        const { error } = await supabaseClient.from('invitations').upsert(cloudRecords);
+                        if (error) {
+                            console.error("Supabase Error:", error);
+                        }
+                    }
 
                     localStorage.setItem('party_db', JSON.stringify(db));
-                    updateDbView();
+                    await updateDbView();
                     doc.save('دعوات_الحفل_افقي.pdf');
                     showToast('تم تصدير الدعوات بنجاح', 'success');
 
@@ -395,7 +429,7 @@
         });
 
         // --- TAB 2: Scanner System (FIXED) ---
-        function onScanSuccess(decodedText) {
+        async function onScanSuccess(decodedText) {
             // إيقاف مؤقت لمنع التكرار
             if (html5QrScanner) {
                 html5QrScanner.pause();
@@ -418,6 +452,14 @@
                 db[decodedText].time = now;
                 localStorage.setItem('party_db', JSON.stringify(db));
                 
+                // تحديث قاعدة البيانات السحابية
+                if (supabaseClient) {
+                    const { error } = await supabaseClient.from('invitations')
+                        .update({ status: 'حضر', attendance_time: now })
+                        .eq('id', decodedText);
+                    if (error) console.error("Update Error:", error);
+                }
+
                 resultDiv.classList.add('bg-green-100', 'text-green-800');
                 resultDiv.innerHTML = `✅ تم تسجيل الحضور بنجاح<br><span class="text-sm">رقم: ${decodedText}</span>`;
                 playBeep('success');
@@ -505,7 +547,18 @@
         }
 
         // --- TAB 3: Database ---
-        function updateDbView() {
+        async function updateDbView() {
+            // مزامنة البيانات من Supabase
+            if (supabaseClient) {
+                const { data, error } = await supabaseClient.from('invitations').select('*');
+                if (!error && data) {
+                    data.forEach(item => {
+                        db[item.id] = { status: item.status, time: item.attendance_time || '-' };
+                    });
+                    localStorage.setItem('party_db', JSON.stringify(db));
+                }
+            }
+
             const tbody = document.getElementById('dbTableBody');
             tbody.innerHTML = '';
             let total = 0, attended = 0;
@@ -539,15 +592,14 @@
             link.click();
         });
 
-        document.getElementById('clearDbBtn').addEventListener('click', () => {
+        document.getElementById('clearDbBtn').addEventListener('click', async () => {
             if(confirm('سيتم حذف كافة البيانات وتصفير السجل. هل أنت متأكد؟')) {
-                db = {}; localStorage.removeItem('party_db'); updateDbView();
+                if (supabaseClient) {
+                    await supabaseClient.from('invitations').delete().neq('id', 'placeholder');
+                }
+                db = {}; localStorage.removeItem('party_db'); await updateDbView();
             }
         });
-
-        updateDbView();
     </script>
 </body>
 </html>
-
-```
